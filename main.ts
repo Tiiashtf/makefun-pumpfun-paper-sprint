@@ -139,6 +139,15 @@ await runBot({
       if (f.side === 'buy' && f.status === 'filled') {
         c.fillSlot = f.slot;
       }
+      if (f.side === 'buy' && f.status !== 'filled') {
+        // A buy that never landed frees the coin for a later try in the same tier.
+        if (c.tier === 'A') c.enteredA = false;
+        if (c.tier === 'B') {
+          c.enteredB = false;
+          tierBEntries -= 1;
+        }
+        c.tier = null;
+      }
       if (f.side === 'sell') {
         selling.delete(f.mint);
         if (f.status === 'filled') {
@@ -167,6 +176,8 @@ await runBot({
     }
 
     // ---- exits: take-profit, creator sell, max hold. Exits go out before entries.
+    // Cash reserved for the sells' tx fees is taken out of `free` up front.
+    let free = state.freeCashLamports();
     for (const [mint, held] of state.positions) {
       if (selling.has(mint)) continue;
       const c = coins.get(mint);
@@ -181,11 +192,11 @@ await runBot({
         if (orders.length >= caps.max_orders_per_batch) break;
         orders.push({ side: 'sell', mint, token_amount: held.token_amount, max_slippage_bps: SLIPPAGE_BPS });
         selling.add(mint);
+        free -= txFee;
       }
     }
 
     // ---- entries: tier A first (it carries the profit), then tier B (it carries the coin count).
-    let free = state.freeCashLamports();
     let slots = caps.max_open_positions - state.committedPositionCount();
     for (const tier of ['A', 'B'] as const) {
       for (const e of batch.events) {
@@ -195,7 +206,8 @@ await runBot({
         const curve = state.curves.get(e.mint);
         if (c === undefined || curve === undefined || curve.complete) continue;
         if (state.positions.has(e.mint) || selling.has(e.mint)) continue;
-        if (tier === 'A' ? c.enteredA : c.enteredB) continue;
+        if (c.enteredA || c.enteredB) continue; // one entry per coin, in either tier
+        if (c.devSold) continue; // never buy a coin whose creator already sold
         if (tier === 'B' && tierBEntries >= MAX_TIER_B_ENTRIES) continue;
         const age = batch.slot - c.createdSlot;
         if (age < 0 || age > MAX_AGE_SLOTS) continue;
